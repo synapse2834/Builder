@@ -1,0 +1,119 @@
+name: Build mt7601u module (POCO F5 / marble)
+
+# Put this file in .github/workflows/ of your Builder repo.
+# Put the config.gz pulled from your RUNNING kernel at configs/running-config.gz.
+# This builds the kernel tree only to get matching symbol CRCs and outputs the .ko files.
+# Do NOT flash anything from this build. Only take the .ko files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_source:
+        description: "Kernel source repo (same one you flashed)"
+        required: true
+        default: "https://github.com/yudharn/Pzqqt-Melt-Rebase"
+      kernel_branch:
+        description: "Branch (same one you flashed)"
+        required: true
+        default: "melt-rebase"
+      kernel_commit:
+        description: "Optional exact commit SHA you flashed (empty = branch head)"
+        required: false
+        default: ""
+      llvm_tag:
+        description: "LLVM release tag used for your kernel, e.g. llvmorg-23.1.6 (empty = latest)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift &
+          wait
+          df -h /
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y bc bison flex libssl-dev libelf-dev libdw-dev \
+            build-essential lz4 git python3 curl dwarves cpio zstd unzip \
+            p7zip-full gcc-aarch64-linux-gnu jq xz-utils
+
+      - name: Clone kernel source
+        run: |
+          git clone -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_source }}" kernel
+          cd kernel
+          if [[ -n "${{ inputs.kernel_commit }}" ]]; then
+            git checkout "${{ inputs.kernel_commit }}"
+          fi
+          git log -1 --oneline
+
+      - name: Download Clang/LLVM
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.llvm_tag }}"
+          if [[ -z "$TAG" ]]; then
+            API=https://api.github.com/repos/llvm/llvm-project/releases/latest
+          else
+            API=https://api.github.com/repos/llvm/llvm-project/releases/tags/${TAG}
+          fi
+          JSON=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$API")
+          URL=$(echo "$JSON" | jq -r '.assets[] | select(.name | test("Linux-X64\\.tar\\.xz$")) | .browser_download_url' | head -n1)
+          echo "==> $(echo "$JSON" | jq -r .tag_name)  $URL"
+          mkdir -p toolchains/llvm-toolchain
+          curl -fsSL "$URL" | tar -xJ -C toolchains/llvm-toolchain --strip-components=1
+          toolchains/llvm-toolchain/bin/clang --version
+
+      - name: Configure (running config + mt7601u as module)
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/toolchains/llvm-toolchain/bin:$PATH"
+          cd kernel
+          mkdir -p out
+          zcat ../configs/running-config.gz > out/.config
+          scripts/config --file out/.config -e WLAN_VENDOR_MEDIATEK -m MT7601U
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E "CONFIG_(LOCALVERSION|MT7601U|MAC80211|CFG80211|MODVERSIONS|CFI_CLANG|LTO_CLANG)" out/.config
+
+      - name: Build kernel + modules (only the .ko files are used)
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/toolchains/llvm-toolchain/bin:$PATH"
+          cd kernel
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- modules
+
+      - name: Collect modules and firmware
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cd kernel/out
+          for d in net/wireless net/mac80211 lib/crypto drivers/net/wireless/mediatek/mt7601u; do
+            find "$d" -name '*.ko' -exec cp -v {} ../../dist/ \; 2>/dev/null || true
+          done
+          cd ../..
+          curl -fsSL -o dist/mt7601u.bin \
+            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek/mt7601u.bin"
+          {
+            echo "kernelrelease: $(cat kernel/out/include/config/kernel.release)"
+            for f in dist/*.ko; do echo "$f: $(modinfo -F vermagic "$f")"; done
+          } | tee dist/INFO.txt
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mt7601u-module
+          path: dist/*
